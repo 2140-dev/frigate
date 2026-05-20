@@ -1,7 +1,10 @@
 package com.sparrowwallet.frigate.bitcoind;
 
 import com.github.arteam.simplejsonrpc.client.JsonRpcClient;
+import com.github.arteam.simplejsonrpc.client.builder.BatchRequestBuilder;
+import com.github.arteam.simplejsonrpc.client.exception.JsonRpcBatchException;
 import com.github.arteam.simplejsonrpc.client.exception.JsonRpcException;
+import com.github.arteam.simplejsonrpc.core.domain.ErrorMessage;
 import com.sparrowwallet.drongo.Network;
 import com.sparrowwallet.drongo.OsType;
 import com.sparrowwallet.drongo.protocol.*;
@@ -49,6 +52,8 @@ public class BitcoindClient {
     private final Timer timer = new Timer(true);
     private final Index blocksIndex;
     private final Index mempoolIndex;
+    private final int rpcBatchSize;
+    private final int blockSyncWindow;
 
     private NetworkInfo networkInfo;
     private String lastBlock;
@@ -112,6 +117,9 @@ public class BitcoindClient {
 
         int cacheSize = config.getIndex().getCacheSizeEntries();
         this.scriptPubKeyCache = Collections.synchronizedMap(lruCache(cacheSize));
+
+        this.rpcBatchSize = Math.max(1, coreConfig.getRpcBatchSize());
+        this.blockSyncWindow = Math.max(1, coreConfig.getBlockSyncWindow());
     }
 
     public void initialize() {
@@ -181,62 +189,134 @@ public class BitcoindClient {
         BitcoindClientService bitcoindService = getBitcoindService();
         HexFormat hexFormat = HexFormat.of();
 
-        for(int i = blocksIndex.getLastBlockIndexed() + 1; i <= tip.height(); i++) {
-            String blockHash = getBitcoindService().getBlockHash(i);
-            if(i > tip.height() - MAX_REORG_DEPTH) {
-                recentBlocksMap.put(i, blockHash);
+        int from = blocksIndex.getLastBlockIndexed() + 1;
+        while(from <= tip.height()) {
+            int to = Math.min(from + blockSyncWindow - 1, tip.height());
+
+            List<Integer> heights = new ArrayList<>(to - from + 1);
+            for(int height = from; height <= to; height++) {
+                heights.add(height);
             }
-            String blockHex = (String)bitcoindService.getBlock(blockHash, 0);
-            Block block = new Block(hexFormat.parseHex(blockHex));
-
-            Map<BlockTransaction, byte[]> eligibleTransactions = new LinkedHashMap<>();
-            Map<HashIndex, Script> spentScriptPubKeys = new HashMap<>();
-            for(Transaction tx : block.getTransactions()) {
-                for(int outputIndex = 0; outputIndex < tx.getOutputs().size(); outputIndex++) {
-                    byte[] scriptPubKeyBytes = tx.getOutputs().get(outputIndex).getScriptBytes();
-                    addtoScriptPubKeyCache(tx.getTxId(), outputIndex, scriptPubKeyBytes);
-                }
-
-                if(!tx.isCoinBase() && containsTaprootOutput(tx)) {
-                    for(TransactionInput txInput : tx.getInputs()) {
-                        HashIndex hashIndex = new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex());
-                        spentScriptPubKeys.put(hashIndex, getScriptPubKey(bitcoindService, hexFormat, hashIndex));
-                    }
-
-                    byte[] tweak = SilentPaymentUtils.getTweak(tx, spentScriptPubKeys, false);
-                    if(tweak != null) {
-                        BlockTransaction blkTx = new BlockTransaction(tx.getTxId(), i, block.getBlockHeader().getTimeAsDate(), 0L, tx, block.getHash());
-                        eligibleTransactions.put(blkTx, SilentPaymentUtils.getSecp256k1PubKey(tweak));
-                    }
+            List<String> blockHashes = getBlockHashesBatch(heights);
+            for(int idx = 0; idx < heights.size(); idx++) {
+                int height = heights.get(idx);
+                if(height > tip.height() - MAX_REORG_DEPTH) {
+                    recentBlocksMap.put(height, blockHashes.get(idx));
                 }
             }
 
-            if(!eligibleTransactions.isEmpty()) {
-                blocksIndex.addToIndex(eligibleTransactions);
+            List<String> blockHexes = getBlockHexBatch(blockHashes);
+
+            List<Block> blocks = new ArrayList<>(blockHexes.size());
+            List<HashIndex> windowOutpoints = new ArrayList<>();
+            for(String blockHex : blockHexes) {
+                Block block = new Block(hexFormat.parseHex(blockHex));
+                blocks.add(block);
+                for(Transaction tx : block.getTransactions()) {
+                    for(int outputIndex = 0; outputIndex < tx.getOutputs().size(); outputIndex++) {
+                        byte[] scriptPubKeyBytes = tx.getOutputs().get(outputIndex).getScriptBytes();
+                        addtoScriptPubKeyCache(tx.getTxId(), outputIndex, scriptPubKeyBytes);
+                    }
+
+                    if(!tx.isCoinBase() && containsTaprootOutput(tx)) {
+                        for(TransactionInput txInput : tx.getInputs()) {
+                            windowOutpoints.add(new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex()));
+                        }
+                    }
+                }
             }
+
+            Map<HashIndex, Script> spentScriptPubKeys = getScriptPubKeys(bitcoindService, hexFormat, windowOutpoints);
+            if(spentScriptPubKeys.size() < windowOutpoints.size()) {
+                throw new JsonRpcException(new ErrorMessage(-5, "Could not resolve all parent transactions for block window " + from + ".." + to, null));
+            }
+
+            for(int idx = 0; idx < blocks.size(); idx++) {
+                Block block = blocks.get(idx);
+                int height = heights.get(idx);
+                Map<BlockTransaction, byte[]> eligibleTransactions = new LinkedHashMap<>();
+                for(Transaction tx : block.getTransactions()) {
+                    if(!tx.isCoinBase() && containsTaprootOutput(tx)) {
+                        byte[] tweak = SilentPaymentUtils.getTweak(tx, spentScriptPubKeys, false);
+                        if(tweak != null) {
+                            BlockTransaction blkTx = new BlockTransaction(tx.getTxId(), height, block.getBlockHeader().getTimeAsDate(), 0L, tx, block.getHash());
+                            eligibleTransactions.put(blkTx, SilentPaymentUtils.getSecp256k1PubKey(tweak));
+                        }
+                    }
+                }
+                if(!eligibleTransactions.isEmpty()) {
+                    blocksIndex.addToIndex(eligibleTransactions);
+                }
+            }
+
+            from = to + 1;
         }
     }
 
     private synchronized void updateMempoolIndex() {
         HexFormat hexFormat = HexFormat.of();
+        BitcoindClientService bitcoindService = getBitcoindService();
 
         //snapshot before the RPC: if the ZMQ consumer removes a txid (R stream) after this point, this diff at worst re-issues a no-op removeFromIndex;
         //if an RBF re-broadcast lands in getRawMempool() in the same window, the re-broadcast's own A event re-ingests it - the diff is not what re-indexes an RBF re-broadcast
         Set<Sha256Hash> knownTxids = new HashSet<>(mempoolTxIds);
-        Set<Sha256Hash> currentMempoolTxids = getBitcoindService().getRawMempool();
+        Set<Sha256Hash> currentMempoolTxids = bitcoindService.getRawMempool();
         Set<Sha256Hash> removedTxids = new HashSet<>(knownTxids);
         removedTxids.removeAll(currentMempoolTxids);
-        Set<Sha256Hash> addedTxids = new HashSet<>(currentMempoolTxids);
+        Set<Sha256Hash> addedTxids = new LinkedHashSet<>(currentMempoolTxids);
         addedTxids.removeAll(knownTxids);
 
+        Set<Sha256Hash> claimedTxids = new LinkedHashSet<>();
+        for(Sha256Hash txid : addedTxids) {
+            if(mempoolTxIds.add(txid)) {
+                claimedTxids.add(txid);
+            }
+        }
+
         Map<BlockTransaction, byte[]> eligibleTransactions = new LinkedHashMap<>();
-        Map<HashIndex, Script> spentScriptPubKeys = new HashMap<>();
+
+        if(!claimedTxids.isEmpty()) {
+            try {
+                Map<Sha256Hash, String> hexByTxid = getRawTransactionHexBatch(claimedTxids);
+
+                List<Transaction> taprootTxs = new ArrayList<>();
+                List<HashIndex> neededOutpoints = new ArrayList<>();
+                for(Sha256Hash txid : claimedTxids) {
+                    String txHex = hexByTxid.get(txid);
+                    if(txHex == null) {
+                        continue;
+                    }
+                    Transaction tx = new Transaction(hexFormat.parseHex(txHex));
+                    for(int outputIndex = 0; outputIndex < tx.getOutputs().size(); outputIndex++) {
+                        addtoScriptPubKeyCache(tx.getTxId(), outputIndex, tx.getOutputs().get(outputIndex).getScriptBytes());
+                    }
+                    if(!tx.isCoinBase() && containsTaprootOutput(tx)) {
+                        taprootTxs.add(tx);
+                        for(TransactionInput txInput : tx.getInputs()) {
+                            neededOutpoints.add(new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex()));
+                        }
+                    }
+                }
+
+                Map<HashIndex, Script> spentScriptPubKeys = getScriptPubKeys(bitcoindService, hexFormat, neededOutpoints);
+
+                for(Transaction tx : taprootTxs) {
+                    if(!allInputsResolved(tx, spentScriptPubKeys)) {
+                        continue;
+                    }
+                    byte[] tweak = SilentPaymentUtils.getTweak(tx, spentScriptPubKeys, false);
+                    if(tweak != null) {
+                        BlockTransaction blkTx = new BlockTransaction(tx.getTxId(), 0, null, 0L, tx, null);
+                        eligibleTransactions.put(blkTx, SilentPaymentUtils.getSecp256k1PubKey(tweak));
+                    }
+                }
+            } catch(RuntimeException e) {
+                claimedTxids.forEach(mempoolTxIds::remove);
+                throw e;
+            }
+        }
 
         try {
-            for(Sha256Hash addedTxid : addedTxids) {
-                ingestMempoolTx(addedTxid, spentScriptPubKeys, eligibleTransactions, hexFormat);
-            }
-
             if(!removedTxids.isEmpty()) {
                 mempoolIndex.removeFromIndex(removedTxids);
             }
@@ -272,10 +352,15 @@ public class BitcoindClient {
             }
 
             if(!tx.isCoinBase() && containsTaprootOutput(tx)) {
+                List<HashIndex> neededOutpoints = new ArrayList<>(tx.getInputs().size());
                 for(TransactionInput txInput : tx.getInputs()) {
-                    HashIndex hashIndex = new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex());
-                    spentScriptPubKeys.put(hashIndex, getScriptPubKey(bitcoindService, hexFormat, hashIndex));
+                    neededOutpoints.add(new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex()));
                 }
+                Map<HashIndex, Script> resolved = getScriptPubKeys(bitcoindService, hexFormat, neededOutpoints);
+                if(resolved.size() < neededOutpoints.size()) {
+                    return;
+                }
+                spentScriptPubKeys.putAll(resolved);
 
                 byte[] tweak = SilentPaymentUtils.getTweak(tx, spentScriptPubKeys, false);
                 if(tweak != null) {
@@ -290,6 +375,16 @@ public class BitcoindClient {
             mempoolTxIds.remove(txid);
             throw e;
         }
+    }
+
+    private static boolean allInputsResolved(Transaction tx, Map<HashIndex, Script> spentScriptPubKeys) {
+        for(TransactionInput txInput : tx.getInputs()) {
+            HashIndex hashIndex = new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex());
+            if(!spentScriptPubKeys.containsKey(hashIndex)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean isLoopbackBitcoind() {
@@ -480,22 +575,125 @@ public class BitcoindClient {
         return tip;
     }
 
-    private Script getScriptPubKey(BitcoindClientService bitcoindClientService, HexFormat hexFormat, HashIndex hashIndex) {
-        Script scriptPubKey = getFromScriptPubKeyCache(hashIndex);
-        if(scriptPubKey == null) {
+    private Map<HashIndex, Script> getScriptPubKeys(BitcoindClientService bitcoindService, HexFormat hexFormat, List<HashIndex> hashIndexes) {
+        Map<HashIndex, Script> result = new HashMap<>(hashIndexes.size());
+        Map<Sha256Hash, List<HashIndex>> missesByParent = new LinkedHashMap<>();
+
+        for(HashIndex hashIndex : hashIndexes) {
+            Script cached = getFromScriptPubKeyCache(hashIndex);
+            if(cached != null) {
+                result.put(hashIndex, cached);
+            } else {
+                missesByParent.computeIfAbsent(hashIndex.getHash(), k -> new ArrayList<>()).add(hashIndex);
+            }
+        }
+
+        if(missesByParent.isEmpty()) {
+            return result;
+        }
+
+        Map<Sha256Hash, String> parentHex = getRawTransactionHexBatch(missesByParent.keySet());
+
+        for(Map.Entry<Sha256Hash, List<HashIndex>> entry : missesByParent.entrySet()) {
+            Sha256Hash parentTxid = entry.getKey();
+            String hex = parentHex.get(parentTxid);
+            if(hex == null) {
+                continue;
+            }
             try {
-                String txHex = (String)bitcoindClientService.getRawTransaction(hashIndex.getHash().toString(), false);
-                Transaction tx = new Transaction(hexFormat.parseHex(txHex));
-                TransactionOutput txOutput = tx.getOutputs().get((int)hashIndex.getIndex());
-                addtoScriptPubKeyCache(hashIndex.getHash(), (int)hashIndex.getIndex(), txOutput.getScriptBytes());
-                scriptPubKey = getFromScriptPubKeyCache(hashIndex);
+                Transaction parent = new Transaction(hexFormat.parseHex(hex));
+                for(HashIndex hashIndex : entry.getValue()) {
+                    TransactionOutput txOutput = parent.getOutputs().get((int)hashIndex.getIndex());
+                    addtoScriptPubKeyCache(hashIndex.getHash(), (int)hashIndex.getIndex(), txOutput.getScriptBytes());
+                    result.put(hashIndex, getFromScriptPubKeyCache(hashIndex));
+                }
             } catch(Exception e) {
-                log.error("Error retrieving scriptPubKey for txid " + hashIndex.getHash() + " output index " + hashIndex.getIndex(), e);
+                log.error("Error parsing parent transaction " + parentTxid, e);
                 throw e;
             }
         }
 
-        return scriptPubKey;
+        return result;
+    }
+
+    private Map<Sha256Hash, String> getRawTransactionHexBatch(Collection<Sha256Hash> txids) {
+        Map<Sha256Hash, String> results = new HashMap<>(txids.size());
+        if(txids.isEmpty()) {
+            return results;
+        }
+
+        List<Sha256Hash> all = new ArrayList<>(txids);
+        for(int offset = 0; offset < all.size(); offset += rpcBatchSize) {
+            int end = Math.min(offset + rpcBatchSize, all.size());
+            BatchRequestBuilder<Integer, String> batch = jsonRpcClient.createBatchRequest()
+                    .keysType(Integer.class)
+                    .returnType(String.class);
+            for(int i = offset; i < end; i++) {
+                batch.add(i - offset, "getrawtransaction", all.get(i).toString(), false);
+            }
+
+            Map<Integer, String> chunk;
+            try {
+                chunk = batch.execute();
+            } catch(JsonRpcBatchException e) {
+                @SuppressWarnings("unchecked")
+                Map<Integer, String> successes = (Map<Integer, String>)e.getSuccesses();
+                chunk = successes;
+                if(log.isDebugEnabled()) {
+                    int chunkOffset = offset;
+                    e.getErrors().forEach((id, err) ->
+                            log.debug("Batch getrawtransaction failed for {}: {}", all.get(chunkOffset + (Integer)id), err.getMessage()));
+                }
+            }
+            for(Map.Entry<Integer, String> entry : chunk.entrySet()) {
+                results.put(all.get(offset + entry.getKey()), entry.getValue());
+            }
+        }
+        return results;
+    }
+
+    private List<String> getBlockHashesBatch(List<Integer> heights) {
+        if(heights.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        String[] ordered = new String[heights.size()];
+        for(int offset = 0; offset < heights.size(); offset += rpcBatchSize) {
+            int end = Math.min(offset + rpcBatchSize, heights.size());
+            BatchRequestBuilder<Integer, String> batch = jsonRpcClient.createBatchRequest()
+                    .keysType(Integer.class)
+                    .returnType(String.class);
+            for(int i = offset; i < end; i++) {
+                batch.add(i - offset, "getblockhash", heights.get(i));
+            }
+            Map<Integer, String> chunk = batch.execute();
+            for(int i = offset; i < end; i++) {
+                ordered[i] = chunk.get(i - offset);
+            }
+        }
+        return Arrays.asList(ordered);
+    }
+
+    private List<String> getBlockHexBatch(List<String> blockHashes) {
+        if(blockHashes.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        String[] ordered = new String[blockHashes.size()];
+        for(int offset = 0; offset < blockHashes.size(); offset += rpcBatchSize) {
+            int end = Math.min(offset + rpcBatchSize, blockHashes.size());
+            BatchRequestBuilder<Integer, String> batch = jsonRpcClient.createBatchRequest()
+                    .keysType(Integer.class)
+                    .returnType(String.class);
+            for(int i = offset; i < end; i++) {
+                batch.add(i - offset, "getblock", blockHashes.get(i), 0);
+            }
+            Map<Integer, String> chunk = batch.execute();
+            for(int i = offset; i < end; i++) {
+                ordered[i] = chunk.get(i - offset);
+            }
+        }
+        return Arrays.asList(ordered);
     }
 
     private class PollTask extends TimerTask {

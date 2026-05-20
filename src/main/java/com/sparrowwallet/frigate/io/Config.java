@@ -231,12 +231,17 @@ public class Config {
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class CoreConfig {
+        public static final int DEFAULT_RPC_BATCH_SIZE = 100;
+        public static final int DEFAULT_BLOCK_SYNC_WINDOW = 100;
+
         private Boolean connect;
         private String server;
         private String authType;
         private String dataDir;
         private String auth;
         private String zmqSequenceEndpoint;
+        private Integer rpcBatchSize;
+        private Integer blockSyncWindow;
 
         public Boolean getConnect() {
             return connect;
@@ -311,6 +316,22 @@ public class Config {
 
         public void setZmqSequenceEndpoint(String zmqSequenceEndpoint) {
             this.zmqSequenceEndpoint = zmqSequenceEndpoint;
+        }
+
+        public int getRpcBatchSize() {
+            return rpcBatchSize != null ? rpcBatchSize : DEFAULT_RPC_BATCH_SIZE;
+        }
+
+        public void setRpcBatchSize(Integer rpcBatchSize) {
+            this.rpcBatchSize = rpcBatchSize;
+        }
+
+        public int getBlockSyncWindow() {
+            return blockSyncWindow != null ? blockSyncWindow : DEFAULT_BLOCK_SYNC_WINDOW;
+        }
+
+        public void setBlockSyncWindow(Integer blockSyncWindow) {
+            this.blockSyncWindow = blockSyncWindow;
         }
     }
 
