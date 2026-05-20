@@ -344,12 +344,13 @@ public class BitcoindClient {
 
         try {
             Map<Sha256Hash, String> hexByTxid = fetchRawTxBatch(addedTxids);
+            Map<Sha256Hash, Transaction> txByTxid = prewarmInputScriptPubKeyCache(hexByTxid, hexFormat);
             for(Sha256Hash addedTxid : addedTxids) {
-                String txHex = hexByTxid.get(addedTxid);
-                if(txHex == null) {
+                Transaction tx = txByTxid.get(addedTxid);
+                if(tx == null) {
                     continue;
                 }
-                ingestMempoolTxFromHex(addedTxid, txHex, spentScriptPubKeys, eligibleTransactions, hexFormat);
+                ingestParsedMempoolTx(addedTxid, tx, spentScriptPubKeys, eligibleTransactions, hexFormat);
             }
 
             if(!removedTxids.isEmpty()) {
@@ -389,29 +390,80 @@ public class BitcoindClient {
         }
     }
 
+    /**
+     * Parse each just-fetched mempool tx hex once, cache its outputs, and batch-fetch parent transactions for any
+     * taproot-eligible inputs that aren't already cached. The returned parsed-tx map is consumed by the per-tx
+     * ingestion loop so we avoid a second parse pass. Outputs from in-diff txs are cached here too so a mempool
+     * tx that spends another in-diff mempool tx hits the cache regardless of ingestion order.
+     *
+     * Without the parent batch-fetch, {@link #ingestParsedMempoolTx} falls back to {@link #getScriptPubKey} per
+     * input, which is one serial RPC per input on cache misses — dominant on high-RTT bitcoind backends.
+     */
+    private Map<Sha256Hash, Transaction> prewarmInputScriptPubKeyCache(Map<Sha256Hash, String> hexByTxid, HexFormat hexFormat) {
+        Map<Sha256Hash, Transaction> txByTxid = new LinkedHashMap<>(hexByTxid.size());
+        Set<Sha256Hash> missingParents = new LinkedHashSet<>();
+
+        for(Map.Entry<Sha256Hash, String> entry : hexByTxid.entrySet()) {
+            Sha256Hash txid = entry.getKey();
+            Transaction tx = new Transaction(hexFormat.parseHex(entry.getValue()));
+            txByTxid.put(txid, tx);
+            for(int outputIndex = 0; outputIndex < tx.getOutputs().size(); outputIndex++) {
+                addtoScriptPubKeyCache(txid, outputIndex, tx.getOutputs().get(outputIndex).getScriptBytes());
+            }
+            if(tx.isCoinBase() || !containsTaprootOutput(tx)) {
+                continue;
+            }
+            for(TransactionInput txInput : tx.getInputs()) {
+                HashIndex hashIndex = new HashIndex(txInput.getOutpoint().getHash(), txInput.getOutpoint().getIndex());
+                if(getFromScriptPubKeyCache(hashIndex) != null) {
+                    continue;
+                }
+                missingParents.add(hashIndex.getHash());
+            }
+        }
+
+        if(missingParents.isEmpty()) {
+            return txByTxid;
+        }
+
+        Map<Sha256Hash, String> parentHexByTxid = fetchRawTxBatch(missingParents);
+        for(Map.Entry<Sha256Hash, String> entry : parentHexByTxid.entrySet()) {
+            try {
+                Transaction parent = new Transaction(hexFormat.parseHex(entry.getValue()));
+                for(int outputIndex = 0; outputIndex < parent.getOutputs().size(); outputIndex++) {
+                    addtoScriptPubKeyCache(entry.getKey(), outputIndex, parent.getOutputs().get(outputIndex).getScriptBytes());
+                }
+            } catch(RuntimeException e) {
+                //unparseable parent - getScriptPubKey will surface this per-input if anything genuinely needed it
+            }
+        }
+
+        return txByTxid;
+    }
+
     private void ingestMempoolTx(Sha256Hash txid, Map<HashIndex, Script> spentScriptPubKeys, Map<BlockTransaction, byte[]> eligibleTransactions, HexFormat hexFormat) {
-        String txHex;
+        Transaction tx;
         try {
-            txHex = (String)getBitcoindService().getRawTransaction(txid.toString(), false);
+            String txHex = (String)getBitcoindService().getRawTransaction(txid.toString(), false);
+            tx = new Transaction(hexFormat.parseHex(txHex));
         } catch(JsonRpcException e) {
             //transaction removed from mempool before we could fetch it
             return;
         }
 
-        ingestMempoolTxFromHex(txid, txHex, spentScriptPubKeys, eligibleTransactions, hexFormat);
+        ingestParsedMempoolTx(txid, tx, spentScriptPubKeys, eligibleTransactions, hexFormat);
     }
 
     /**
-     * Ingest an already-fetched mempool transaction. Idempotent — gated on an atomic insert into {@link #mempoolTxIds},
+     * Ingest an already-parsed mempool transaction. Idempotent — gated on an atomic insert into {@link #mempoolTxIds},
      * so a txid already ingested (via ZMQ or the safety-net diff) is skipped.
      */
-    private void ingestMempoolTxFromHex(Sha256Hash txid, String txHex, Map<HashIndex, Script> spentScriptPubKeys, Map<BlockTransaction, byte[]> eligibleTransactions, HexFormat hexFormat) {
+    private void ingestParsedMempoolTx(Sha256Hash txid, Transaction tx, Map<HashIndex, Script> spentScriptPubKeys, Map<BlockTransaction, byte[]> eligibleTransactions, HexFormat hexFormat) {
         if(!mempoolTxIds.add(txid)) {
             return;
         }
 
         try {
-            Transaction tx = new Transaction(hexFormat.parseHex(txHex));
             for(int outputIndex = 0; outputIndex < tx.getOutputs().size(); outputIndex++) {
                 byte[] scriptPubKeyBytes = tx.getOutputs().get(outputIndex).getScriptBytes();
                 addtoScriptPubKeyCache(tx.getTxId(), outputIndex, scriptPubKeyBytes);
